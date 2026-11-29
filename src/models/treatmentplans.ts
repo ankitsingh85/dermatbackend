@@ -12,6 +12,32 @@ const isValidUrl = (value: string) => {
   }
 };
 
+export interface IClinicPricing {
+  clinic: mongoose.Types.ObjectId;
+  payableAmount?: number;
+  gstPercent?: number;
+}
+
+const ClinicPricingSchema = new Schema<IClinicPricing>(
+  {
+    clinic: {
+      type: Schema.Types.ObjectId,
+      ref: "Clinic",
+      required: true,
+    },
+    payableAmount: {
+      type: Number,
+      min: [0, "Payable amount cannot be negative"],
+    },
+    gstPercent: {
+      type: Number,
+      min: [0, "GST % cannot be negative"],
+      max: [100, "GST % cannot exceed 100"],
+    },
+  },
+  { _id: false },
+);
+
 export interface ITreatmentPlan extends Document {
   tuc: string;
 
@@ -21,6 +47,9 @@ export interface ITreatmentPlan extends Document {
 
   // MULTIPLE CLINIC
   clinic: mongoose.Types.ObjectId[];
+
+  // PER-CLINIC PRICING (payable amount + GST % for each selected clinic)
+  clinicPricing: IClinicPricing[];
 
   description?: string;
 
@@ -99,6 +128,11 @@ const TreatmentPlanSchema = new Schema<ITreatmentPlan>(
         required: true,
       },
     ],
+
+    clinicPricing: {
+      type: [ClinicPricingSchema],
+      default: [],
+    },
 
     description: {
       type: String,

@@ -14,6 +14,24 @@ export interface IHiringDetails {
   additionalInfo?: string;
 }
 
+export type HiringPaymentStatus = "none" | "requested" | "paid";
+export type HiringRequestType = "paid" | "free";
+
+/** Hiring fee for this request. "requested" = the clinic owes `amount`
+ * (chosen at checkout, or asked for by admin from the chat). */
+export interface IHiringPayment {
+  status: HiringPaymentStatus;
+  amount: number;
+  note?: string;
+  source?: "checkout" | "admin";
+  requestedAt?: Date;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  method?: string;
+  methodDetails?: string;
+  paidAt?: Date;
+}
+
 export interface IHiringRequest extends Document {
   requestNumber: string;
   requesterType: HiringRequesterType;
@@ -23,6 +41,8 @@ export interface IHiringRequest extends Document {
   requesterPhone?: string;
   status: HiringRequestStatus;
   hiringDetails: IHiringDetails;
+  requestType: HiringRequestType;
+  payment: IHiringPayment;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -37,6 +57,22 @@ const HiringDetailsSchema = new Schema<IHiringDetails>(
     salaryRange: { type: String, trim: true, default: "" },
     requiredSkills: { type: String, trim: true, default: "" },
     additionalInfo: { type: String, trim: true, default: "" },
+  },
+  { _id: false }
+);
+
+const HiringPaymentSchema = new Schema<IHiringPayment>(
+  {
+    status: { type: String, enum: ["none", "requested", "paid"], default: "none" },
+    amount: { type: Number, default: 0, min: 0 },
+    note: { type: String, trim: true, default: "" },
+    source: { type: String, enum: ["checkout", "admin"] },
+    requestedAt: { type: Date },
+    razorpayOrderId: { type: String, trim: true },
+    razorpayPaymentId: { type: String, trim: true },
+    method: { type: String, trim: true },
+    methodDetails: { type: String, trim: true },
+    paidAt: { type: Date },
   },
   { _id: false }
 );
@@ -60,6 +96,8 @@ const HiringRequestSchema = new Schema<IHiringRequest>(
       index: true,
     },
     hiringDetails: { type: HiringDetailsSchema, required: true },
+    requestType: { type: String, enum: ["paid", "free"], default: "free" },
+    payment: { type: HiringPaymentSchema, default: () => ({ status: "none", amount: 0 }) },
   },
   { timestamps: true }
 );

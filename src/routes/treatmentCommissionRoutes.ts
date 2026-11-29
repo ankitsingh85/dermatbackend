@@ -2,15 +2,74 @@ import express, { Request, Response } from "express";
 import mongoose from "mongoose";
 import Order from "../models/order";
 import TreatmentCommission from "../models/treatmentCommission";
+import TreatmentPlan from "../models/treatmentplans";
+import Clinic from "../models/clinic";
 
 const router = express.Router();
 
-// There's no fixed commission percentage anywhere in the system, so GST is
-// the only derived figure here — a flat services rate applied to whatever
-// clinic-payable amount the admin enters.
-const GST_RATE = 0.18;
+// Fallback GST % when neither the saved row nor the treatment plan's
+// per-clinic pricing has one.
+const DEFAULT_GST_PERCENT = 18;
 
 const round2 = (value: number) => Math.round((value || 0) * 100) / 100;
+
+type PlanClinicPricing = { payableAmount?: number; gstPercent?: number };
+// Key: `${treatmentPlanId}_${clinicId}`
+type PlanPricingMap = Map<string, PlanClinicPricing>;
+
+// Order line items store the treatment plan's _id as `id`. Pull the first
+// ObjectId out of it in case a suffix was ever appended.
+const extractPlanId = (itemId: unknown) => {
+  const match = String(itemId ?? "").match(/[a-f0-9]{24}/i);
+  return match ? match[0] : "";
+};
+
+/** Loads per-clinic pricing (payable amount + GST %) for the treatment
+ * plans referenced by the given order line items. */
+const loadPlanPricing = async (items: any[]): Promise<PlanPricingMap> => {
+  const planIds = Array.from(
+    new Set(items.map((item) => extractPlanId(item.id)).filter(Boolean))
+  );
+  const map: PlanPricingMap = new Map();
+  if (!planIds.length) return map;
+
+  const plans = await TreatmentPlan.find(
+    { _id: { $in: planIds } },
+    "clinicPricing"
+  ).lean();
+
+  for (const plan of plans as any[]) {
+    for (const entry of plan.clinicPricing || []) {
+      map.set(`${plan._id}_${entry.clinic}`, {
+        payableAmount: entry.payableAmount,
+        gstPercent: entry.gstPercent,
+      });
+    }
+  }
+  return map;
+};
+
+/** Loads clinic emails (keyed by clinic id) for the given order line items. */
+const loadClinicEmails = async (items: any[]): Promise<Map<string, string>> => {
+  const clinicIds = Array.from(
+    new Set(
+      items
+        .map((item) => String(item.clinicId || ""))
+        .filter((id) => mongoose.isValidObjectId(id))
+    )
+  );
+  const map = new Map<string, string>();
+  if (!clinicIds.length) return map;
+
+  const clinics = await Clinic.find({ _id: { $in: clinicIds } }, "email").lean();
+  for (const clinic of clinics as any[]) {
+    if (clinic.email) map.set(String(clinic._id), String(clinic.email));
+  }
+  return map;
+};
+
+const getPlanPricing = (map: PlanPricingMap, item: any) =>
+  map.get(`${extractPlanId(item.id)}_${item.clinicId}`);
 
 type TreatmentCommissionRow = {
   key: string;
@@ -22,9 +81,11 @@ type TreatmentCommissionRow = {
   treatmentPackage: string;
   clinicId: string;
   clinicName: string;
+  clinicEmail: string;
   saleAmount: number;
   orderStatus: string;
   clinicPayableAmount: number;
+  gstPercent: number;
   gstAmount: number;
   adjustmentAmount: number;
   netPayableAmount: number;
@@ -38,14 +99,27 @@ const buildRow = (
   item: any,
   record?: {
     clinicPayableAmount?: number;
+    gstPercent?: number;
     adjustmentAmount?: number;
     settlementStatus?: "Pending" | "Settled";
     settlementDate?: Date | null;
     comments?: string;
-  }
+  },
+  planPricing?: PlanClinicPricing,
+  clinicEmail?: string
 ): TreatmentCommissionRow => {
-  const clinicPayableAmount = round2(record?.clinicPayableAmount || 0);
-  const gstAmount = round2(clinicPayableAmount * GST_RATE);
+  const quantity = item.quantity || 1;
+  // A value the admin saved on the row wins. Otherwise (no row yet, or the
+  // old default of 0) fall back to the treatment plan's payable amount for
+  // this clinic, multiplied by quantity like the sale amount.
+  const clinicPayableAmount = round2(
+    record?.clinicPayableAmount
+      ? record.clinicPayableAmount
+      : (planPricing?.payableAmount || 0) * quantity
+  );
+  const gstPercent =
+    record?.gstPercent ?? planPricing?.gstPercent ?? DEFAULT_GST_PERCENT;
+  const gstAmount = round2((clinicPayableAmount * gstPercent) / 100);
   const adjustmentAmount = round2(record?.adjustmentAmount || 0);
   const netPayableAmount = round2(clinicPayableAmount + gstAmount + adjustmentAmount);
 
@@ -59,6 +133,7 @@ const buildRow = (
     treatmentPackage: item.name,
     clinicId: item.clinicId || "",
     clinicName: item.clinicName || "Not specified",
+    clinicEmail: clinicEmail || "",
     saleAmount: round2((item.price || 0) * (item.quantity || 1)),
     // Mirrors the clinic's own OTP-verified "start treatment" flow — once
     // that's done, it's a more accurate status than the generic
@@ -70,6 +145,7 @@ const buildRow = (
         ? "Treatment Started"
         : order.status || "Pending",
     clinicPayableAmount,
+    gstPercent,
     gstAmount,
     adjustmentAmount,
     netPayableAmount,
@@ -93,14 +169,31 @@ router.get("/", async (_req: Request, res: Response) => {
     const records = await TreatmentCommission.find({ orderId: { $in: orderIds } }).lean();
     const recordMap = new Map(records.map((r: any) => [`${r.orderId}_${r.itemId}`, r]));
 
-    const rows: TreatmentCommissionRow[] = [];
-    for (const order of orders as any[]) {
-      const treatmentItems = (order.products || []).filter(
+    const itemsByOrder = (orders as any[]).map((order) => ({
+      order,
+      items: (order.products || []).filter(
         (item: any) => item.itemType === "treatment"
-      );
-      for (const item of treatmentItems) {
+      ),
+    }));
+    const allItems = itemsByOrder.flatMap((o) => o.items);
+    const [pricingMap, clinicEmails] = await Promise.all([
+      loadPlanPricing(allItems),
+      loadClinicEmails(allItems),
+    ]);
+
+    const rows: TreatmentCommissionRow[] = [];
+    for (const { order, items } of itemsByOrder) {
+      for (const item of items) {
         const record = recordMap.get(`${order._id}_${item.id}`);
-        rows.push(buildRow(order, item, record));
+        rows.push(
+          buildRow(
+            order,
+            item,
+            record,
+            getPlanPricing(pricingMap, item),
+            clinicEmails.get(String(item.clinicId))
+          )
+        );
       }
     }
 
@@ -135,14 +228,31 @@ router.get("/clinic/:clinicId", async (req: Request, res: Response) => {
     }).lean();
     const recordMap = new Map(records.map((r: any) => [`${r.orderId}_${r.itemId}`, r]));
 
-    const rows: TreatmentCommissionRow[] = [];
-    for (const order of orders as any[]) {
-      const treatmentItems = (order.products || []).filter(
+    const itemsByOrder = (orders as any[]).map((order) => ({
+      order,
+      items: (order.products || []).filter(
         (item: any) => item.itemType === "treatment" && item.clinicId === clinicId
-      );
-      for (const item of treatmentItems) {
+      ),
+    }));
+    const allItems = itemsByOrder.flatMap((o) => o.items);
+    const [pricingMap, clinicEmails] = await Promise.all([
+      loadPlanPricing(allItems),
+      loadClinicEmails(allItems),
+    ]);
+
+    const rows: TreatmentCommissionRow[] = [];
+    for (const { order, items } of itemsByOrder) {
+      for (const item of items) {
         const record = recordMap.get(`${order._id}_${item.id}`);
-        rows.push(buildRow(order, item, record));
+        rows.push(
+          buildRow(
+            order,
+            item,
+            record,
+            getPlanPricing(pricingMap, item),
+            clinicEmails.get(String(item.clinicId))
+          )
+        );
       }
     }
 
@@ -172,13 +282,26 @@ router.put("/:orderId/:itemId", async (req: Request, res: Response) => {
       return res.status(404).json({ message: "Treatment line item not found on this order" });
     }
 
-    const { clinicPayableAmount, adjustmentAmount, settlementStatus, settlementDate, comments } =
-      req.body || {};
+    const {
+      clinicPayableAmount,
+      gstPercent,
+      adjustmentAmount,
+      settlementStatus,
+      settlementDate,
+      comments,
+    } = req.body || {};
 
     const update: Record<string, unknown> = { clinicId: item.clinicId };
     if (clinicPayableAmount !== undefined) {
       const parsed = Number(clinicPayableAmount);
       update.clinicPayableAmount = Number.isFinite(parsed) ? parsed : 0;
+    }
+    if (gstPercent !== undefined && gstPercent !== null && gstPercent !== "") {
+      const parsed = Number(gstPercent);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
+        return res.status(400).json({ message: "GST % must be between 0 and 100" });
+      }
+      update.gstPercent = parsed;
     }
     if (adjustmentAmount !== undefined) {
       const parsed = Number(adjustmentAmount);
@@ -203,7 +326,19 @@ router.put("/:orderId/:itemId", async (req: Request, res: Response) => {
       { upsert: true, new: true }
     ).lean();
 
-    return res.json(buildRow(order, item, record as any));
+    const [pricingMap, clinicEmails] = await Promise.all([
+      loadPlanPricing([item]),
+      loadClinicEmails([item]),
+    ]);
+    return res.json(
+      buildRow(
+        order,
+        item,
+        record as any,
+        getPlanPricing(pricingMap, item),
+        clinicEmails.get(String(item.clinicId))
+      )
+    );
   } catch (err: any) {
     console.error("❌ Error updating treatment commission:", err.message);
     return res.status(500).json({ message: "Failed to update treatment commission" });

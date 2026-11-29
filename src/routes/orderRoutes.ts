@@ -6,6 +6,7 @@ import User from "../models/user";
 import B2BUser from "../models/B2BUser";
 import Clinic from "../models/clinic";
 import ClinicSubscription from "../models/clinicSubscription";
+import HiringRequest from "../models/hiringRequest";
 import Chat from "../models/chat";
 import Message from "../models/message";
 import Doctor from "../models/doctor";
@@ -19,6 +20,10 @@ import {
   buildClinicTreatmentCancellationEmail,
 } from "../utils/orderConfirmationEmail";
 import { sendTwoFactorOtp, verifyTwoFactorOtp } from "../utils/twoFactorOtp";
+import {
+  autoCreateShipmentIfEligible,
+  cancelShipmentForOrder,
+} from "../utils/shipmentService";
 // import UserProfile from "../models/userinformation";
 
 const router = express.Router();
@@ -255,6 +260,11 @@ router.post("/", async (req, res) => {
     });
 
     const savedOrder = await order.save();
+
+    // Hand physical product orders to Shiprocket in the background — never
+    // blocks or fails the already-paid order. Failures are saved on
+    // order.shipment.error and can be retried from the admin panel.
+    autoCreateShipmentIfEligible(String(savedOrder._id));
 
     // Record usage against the coupon itself so admin-side reporting and
     // the usageLimit check both reflect it. Best-effort — a coupon-tracking
@@ -641,6 +651,63 @@ const fetchClinicSubscriptionTransactions = async () => {
   }));
 };
 
+/** Paid hiring fees as transaction rows (category "hiringFee"). Only paid
+ * fees are included — like subscriptions, a row here means money received.
+ * The requester's name/email/phone are snapshotted on the request, so they
+ * are mapped onto the same owner fields the other rows use. */
+const fetchHiringFeeTransactions = async () => {
+  const requests = await HiringRequest.find({ "payment.status": "paid" })
+    .sort({ "payment.paidAt": -1 })
+    .lean();
+
+  return requests.map((r: any) => {
+    const contact = {
+      _id: String(r.requesterId),
+      name: r.requesterName,
+      clinicName: r.requesterName,
+      email: r.requesterEmail,
+      contactNo: r.requesterPhone,
+      contactNumber: r.requesterPhone,
+    };
+    const ownerType =
+      r.requesterType === "clinic" ? "clinic" : r.requesterType === "b2buser" ? "b2buser" : "user";
+    const amount = Number(r.payment?.amount) || 0;
+    const role = r.hiringDetails?.roleRequired || "Staff";
+    const members = Number(r.hiringDetails?.teamMembersRequired) || 1;
+    return {
+      _id: String(r._id),
+      orderType: "hiring-fee",
+      ownerType,
+      products: [
+        {
+          id: String(r._id),
+          name: `Hiring fee — ${role} (${members} member${members > 1 ? "s" : ""}) · ${r.requestNumber}`,
+          quantity: 1,
+          price: amount,
+          itemType: "hiring-fee",
+        },
+      ],
+      totalAmount: amount,
+      paymentMethod: r.payment?.method || "online",
+      paymentMethodDetails: r.payment?.methodDetails,
+      paymentStatus: "success",
+      status: "Paid",
+      createdAt: r.payment?.paidAt || r.updatedAt || r.createdAt,
+      category: "hiringFee" as const,
+      userId: ownerType === "user" ? contact : null,
+      clinicId: ownerType === "clinic" ? contact : null,
+      b2bUserId: ownerType === "b2buser" ? contact : null,
+      hiringMeta: {
+        requestNumber: r.requestNumber,
+        requesterType: r.requesterType,
+        roleRequired: role,
+        razorpayPaymentId: r.payment?.razorpayPaymentId,
+        source: r.payment?.source,
+      },
+    };
+  });
+};
+
 /** ✅ ADMIN: Transactions report — every order tagged with a derived
  * `category` (product/treatment/b2b/consultation/course/workshop) plus
  * every clinic subscription purchase (category "clinicSubscription", see
@@ -659,7 +726,7 @@ router.get("/admin/transactions", async (_req, res) => {
     // a B2B order apart. The raw id is resolved manually below instead,
     // after categorization has already run on it.
     const orders = await Order.find()
-      .populate("userId", "name email")
+      .populate("userId", "name email contactNo")
       .populate("clinicId", "clinicName email contactNumber")
       .sort({ createdAt: -1 });
 
@@ -802,8 +869,9 @@ router.get("/admin/transactions", async (_req, res) => {
     }
 
     const subscriptionTransactions = await fetchClinicSubscriptionTransactions();
+    const hiringFeeTransactions = await fetchHiringFeeTransactions();
 
-    const combined = [...withCategory, ...subscriptionTransactions].sort(
+    const combined = [...withCategory, ...subscriptionTransactions, ...hiringFeeTransactions].sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
 
@@ -852,6 +920,27 @@ router.put("/:orderId/cancel", async (req, res) => {
     }
     if (order.status === "Delivered") {
       return res.status(400).json({ message: "A delivered order cannot be cancelled" });
+    }
+    if (order.status === "Shipped") {
+      return res.status(400).json({
+        message:
+          "This order has already been shipped and can't be cancelled here. Please contact our support team.",
+      });
+    }
+
+    // Cancel the courier shipment first — if Shiprocket refuses (e.g. it was
+    // just picked up), keep the order active rather than cancel a parcel
+    // that's already on its way.
+    if ((order as any).shipment?.srOrderId) {
+      try {
+        await cancelShipmentForOrder(order);
+      } catch (shipErr: any) {
+        console.error("Shiprocket cancel failed:", shipErr?.message);
+        return res.status(400).json({
+          message:
+            "This order is already with the courier and can't be cancelled here. Please contact our support team.",
+        });
+      }
     }
 
     // Patients can't self-cancel a treatment booking — it needs the clinic
@@ -968,10 +1057,26 @@ router.put("/:orderId/status", async (req, res) => {
     const order = await Order.findById(orderId);
     if (!order) return res.status(404).json({ message: "Order not found" });
 
+    // Cancelling an order from admin also cancels its courier shipment.
+    let shipmentWarning: string | undefined;
+    if (status === "Cancelled" && (order as any).shipment?.srOrderId) {
+      try {
+        await cancelShipmentForOrder(order);
+      } catch (shipErr: any) {
+        shipmentWarning = `Order cancelled, but the Shiprocket shipment could not be cancelled: ${
+          shipErr?.message || "unknown error"
+        }`;
+      }
+    }
+
     (order as any).status = status;
     await order.save();
 
-    res.status(200).json({ message: "Order status updated", order });
+    res.status(200).json({
+      message: shipmentWarning || "Order status updated",
+      order,
+      ...(shipmentWarning ? { shipmentWarning } : {}),
+    });
   } catch (err: any) {
     console.error("❌ Error updating order status:", err.message);
     res.status(500).json({ message: "Failed to update order status", error: err.message });

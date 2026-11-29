@@ -1,5 +1,40 @@
 import mongoose, { Document, Schema } from "mongoose";
 
+export interface IShipmentEvent {
+  status?: string;
+  activity?: string;
+  location?: string;
+  date?: Date;
+}
+
+/** Courier shipment created for a product order (currently Shiprocket). */
+export interface IOrderShipment {
+  provider: "shiprocket";
+  channelOrderId?: string; // the order_id we sent to Shiprocket
+  srOrderId?: number; // Shiprocket's own order id
+  shipmentId?: number;
+  awbCode?: string;
+  courierId?: number;
+  courierName?: string;
+  status?: string; // latest raw courier status, e.g. "IN TRANSIT"
+  labelUrl?: string;
+  invoiceUrl?: string;
+  trackingUrl?: string;
+  pickupScheduledDate?: string;
+  pickupTokenNumber?: string;
+  etd?: string;
+  weightKg?: number;
+  lengthCm?: number;
+  breadthCm?: number;
+  heightCm?: number;
+  attempts?: number;
+  error?: string; // last error from Shiprocket, shown to admin
+  createdAt?: Date;
+  deliveredAt?: Date;
+  lastSyncedAt?: Date;
+  history?: IShipmentEvent[];
+}
+
 export interface IOrder extends Document {
   userId?: mongoose.Types.ObjectId;
   clinicId?: mongoose.Types.ObjectId;
@@ -28,7 +63,16 @@ export interface IOrder extends Document {
   address: {
     type: string;
     address: string;
+    // Structured parts of the delivery address — needed by the courier
+    // (Shiprocket). Optional because older orders only have the text line.
+    fullName?: string;
+    phone?: string;
+    line1?: string;
+    city?: string;
+    state?: string;
+    pincode?: string;
   };
+  shipment?: IOrderShipment;
   paymentStatus?: "pending" | "success" | "failed";
   status?: "Pending" | "Shipped" | "Delivered" | "Cancelled";
   // Set once the clinic has OTP-verified the patient in person and begun
@@ -107,6 +151,52 @@ const OrderSchema = new Schema<IOrder>(
         required: true,
       },
       address: { type: String, required: true },
+      fullName: { type: String, trim: true },
+      phone: { type: String, trim: true },
+      line1: { type: String, trim: true },
+      city: { type: String, trim: true },
+      state: { type: String, trim: true },
+      pincode: { type: String, trim: true },
+    },
+    shipment: {
+      type: new Schema<IOrderShipment>(
+        {
+          provider: { type: String, enum: ["shiprocket"], default: "shiprocket" },
+          channelOrderId: String,
+          srOrderId: Number,
+          shipmentId: Number,
+          awbCode: String,
+          courierId: Number,
+          courierName: String,
+          status: String,
+          labelUrl: String,
+          invoiceUrl: String,
+          trackingUrl: String,
+          pickupScheduledDate: String,
+          pickupTokenNumber: String,
+          etd: String,
+          weightKg: Number,
+          lengthCm: Number,
+          breadthCm: Number,
+          heightCm: Number,
+          attempts: { type: Number, default: 0 },
+          error: String,
+          createdAt: Date,
+          deliveredAt: Date,
+          lastSyncedAt: Date,
+          history: [
+            {
+              _id: false,
+              status: String,
+              activity: String,
+              location: String,
+              date: Date,
+            },
+          ],
+        },
+        { _id: false }
+      ),
+      required: false,
     },
     paymentStatus: {
       type: String,

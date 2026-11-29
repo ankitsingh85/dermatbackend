@@ -10,7 +10,15 @@ export interface ITicketAttachment {
   name: string;
 }
 
+export type TicketMessageKind =
+  | "message"
+  | "payment_request"
+  | "payment_cancelled"
+  | "payment_received";
+
 export interface ITicketMessage {
+  kind?: TicketMessageKind;
+  amount?: number;
   senderType: TicketMessageSender;
   senderName?: string;
   message: string;
@@ -51,6 +59,12 @@ const TicketAttachmentSchema = new Schema<ITicketAttachment>(
 
 const TicketMessageSchema = new Schema<ITicketMessage>(
   {
+    kind: {
+      type: String,
+      enum: ["message", "payment_request", "payment_cancelled", "payment_received"],
+      default: "message",
+    },
+    amount: { type: Number },
     senderType: {
       type: String,
       enum: ["requester", "admin"],

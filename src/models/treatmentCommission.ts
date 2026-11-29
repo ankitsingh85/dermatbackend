@@ -14,6 +14,9 @@ export interface ITreatmentCommission extends Document {
   // payable amount is entered manually by admin per booking rather than
   // auto-calculated from a percentage.
   clinicPayableAmount: number;
+  // GST % applied to the clinic payable amount. Saved with the row so later
+  // changes to the treatment plan's GST % don't alter already-saved rows.
+  gstPercent?: number;
   adjustmentAmount: number;
   settlementStatus: "Pending" | "Settled";
   settlementDate?: Date;
@@ -40,6 +43,11 @@ const TreatmentCommissionSchema = new Schema<ITreatmentCommission>(
     clinicPayableAmount: {
       type: Number,
       default: 0,
+    },
+    gstPercent: {
+      type: Number,
+      min: 0,
+      max: 100,
     },
     adjustmentAmount: {
       type: Number,

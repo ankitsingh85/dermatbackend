@@ -377,11 +377,21 @@ router.get("/public", async (req: Request, res: Response) => {
 
     const coupons = await Coupon.find(query)
       .select(
-        "couponCode couponName discountType discountValue serviceSection subService cartValue maxDiscount expiryDate"
+        "couponCode couponName discountType discountValue serviceSection subService cartValue maxDiscount expiryDate usageLimit timesUsed"
       )
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
 
-    return res.json(coupons);
+    // Hide coupons that have hit their overall usage limit — they can never
+    // be applied, so there's no point advertising them. Strip the usage
+    // counters from the response afterwards.
+    const available = coupons
+      .filter(
+        (c: any) => c.usageLimit === undefined || c.usageLimit === null || (c.timesUsed || 0) < c.usageLimit
+      )
+      .map(({ usageLimit, timesUsed, ...rest }: any) => rest);
+
+    return res.json(available);
   } catch (err: any) {
     return res.status(500).json({ message: err.message || "Failed to fetch public coupons" });
   }

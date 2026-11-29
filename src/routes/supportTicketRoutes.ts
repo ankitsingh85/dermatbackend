@@ -4,6 +4,15 @@ import SupportTicket, { TicketPriority, TicketStatus } from "../models/supportTi
 import upload from "../middleware/uploads";
 import { businessAuth, optionalBusinessAuth, BusinessAuthRequest } from "../middleware/authBusiness";
 import { resolveRequesterProfile } from "../utils/resolveRequesterProfile";
+import { attachHiringPayment } from "../utils/hiringPayment";
+
+/** A ticket (doc or lean) plus its hiring request's fee status. */
+const withHiring = async (ticket: any) => {
+  if (!ticket) return ticket;
+  const plain = typeof ticket.toObject === "function" ? ticket.toObject() : ticket;
+  const [out] = await attachHiringPayment([plain]);
+  return out;
+};
 
 const router = express.Router();
 
@@ -132,7 +141,7 @@ router.get("/mine", businessAuth, async (req: BusinessAuthRequest, res: Response
       .select("-messages")
       .lean();
 
-    return res.json(tickets);
+    return res.json(await attachHiringPayment(tickets));
   } catch (err: any) {
     console.error("Fetch my tickets error:", err);
     return res.status(500).json({ message: "Failed to fetch tickets", error: err.message });
@@ -158,7 +167,7 @@ router.get("/", async (req: Request, res: Response) => {
       .select("-messages")
       .lean();
 
-    return res.json(tickets);
+    return res.json(await attachHiringPayment(tickets));
   } catch (err: any) {
     console.error("Fetch all tickets error:", err);
     return res.status(500).json({ message: "Failed to fetch tickets", error: err.message });
@@ -183,16 +192,17 @@ router.get("/:id", optionalBusinessAuth, async (req: BusinessAuthRequest, res: R
       return res.status(403).json({ message: "You cannot view this ticket" });
     }
 
-    return res.json(ticket);
+    return res.json(await withHiring(ticket));
   } catch (err: any) {
     console.error("Fetch ticket error:", err);
     return res.status(500).json({ message: "Failed to fetch ticket", error: err.message });
   }
 });
 
-/** Reply — from the business owner (auth'd, reopens as "open") or from
- * admin (no auth token sent, reopens/marks as "answered"). Replying on a
- * closed ticket reopens it, same as the reference support-desk flow. */
+/** Reply — from admin (no auth token sent, marks as "answered", and
+ * reopens a closed chat) or from the business owner (auth'd, sets "open").
+ * The owner can only reply after admin has replied at least once, and
+ * never on a closed chat. */
 router.post(
   "/:id/reply",
   optionalBusinessAuth,
@@ -224,6 +234,15 @@ router.post(
         if (String(ticket.requesterId) !== String(req.business.id)) {
           return res.status(403).json({ message: "You cannot reply to this ticket" });
         }
+        if (ticket.status === "closed") {
+          return res.status(403).json({ message: "This chat has been closed by our team" });
+        }
+        const hasAdminReply = ticket.messages.some((m) => m.senderType === "admin");
+        if (!hasAdminReply) {
+          return res.status(403).json({
+            message: "You can reply once our team has responded to your request",
+          });
+        }
         senderType = "requester";
         senderName = ticket.requesterName;
         nextStatus = "open";
@@ -237,7 +256,7 @@ router.post(
       ticket.status = nextStatus;
       await ticket.save();
 
-      return res.status(201).json({ message: "Reply sent", ticket });
+      return res.status(201).json({ message: "Reply sent", ticket: await withHiring(ticket) });
     } catch (err: any) {
       console.error("Reply to ticket error:", err);
       return res.status(500).json({ message: "Failed to send reply", error: err.message });
@@ -245,10 +264,8 @@ router.post(
   }
 );
 
-/** Change ticket status directly (e.g. close without replying) — from
- * admin (no auth token sent, matching this app's admin-route convention)
- * or from the ticket's own requester (auth'd, can only touch their own
- * ticket — e.g. to mark it resolved). */
+/** Change ticket status directly (e.g. close without replying) — admin
+ * only (no auth token sent, matching this app's admin-route convention). */
 router.patch("/:id/status", optionalBusinessAuth, async (req: BusinessAuthRequest, res: Response) => {
   try {
     const { id } = req.params;
@@ -261,11 +278,9 @@ router.patch("/:id/status", optionalBusinessAuth, async (req: BusinessAuthReques
       return res.status(400).json({ message: "Invalid status" });
     }
 
+    // Only admin can close / reopen a chat.
     if (req.business) {
-      const owned = await SupportTicket.exists({ _id: id, requesterId: req.business.id });
-      if (!owned) {
-        return res.status(403).json({ message: "You cannot update this ticket" });
-      }
+      return res.status(403).json({ message: "Only our team can close or reopen this chat" });
     }
 
     const ticket = await SupportTicket.findByIdAndUpdate(id, { status }, { new: true });
@@ -273,7 +288,7 @@ router.patch("/:id/status", optionalBusinessAuth, async (req: BusinessAuthReques
       return res.status(404).json({ message: "Ticket not found" });
     }
 
-    return res.json({ message: "Status updated", ticket });
+    return res.json({ message: "Status updated", ticket: await withHiring(ticket) });
   } catch (err: any) {
     console.error("Update ticket status error:", err);
     return res.status(500).json({ message: "Failed to update status", error: err.message });

@@ -170,6 +170,64 @@ const parseUploadedStringArray = (value: unknown): string[] => {
   return [];
 };
 
+type ClinicPricingEntry = {
+  clinic: string;
+  payableAmount?: number;
+  gstPercent?: number;
+};
+
+/**
+ * Parses the `clinicPricing` field (JSON string from FormData, or an array)
+ * and keeps only entries for clinics in `clinicIds`.
+ * Returns `{ error }` on invalid input.
+ */
+const parseClinicPricing = (
+  raw: unknown,
+  clinicIds: string[]
+): { value: ClinicPricingEntry[] } | { error: string } => {
+  if (raw === undefined || raw === null || raw === "") return { value: [] };
+
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return { error: "Invalid clinic pricing data" };
+    }
+  }
+  if (!Array.isArray(parsed)) return { error: "Invalid clinic pricing data" };
+
+  const allowed = new Set(clinicIds.map(String));
+  const result: ClinicPricingEntry[] = [];
+
+  for (const item of parsed as any[]) {
+    const clinicId = String(item?.clinic ?? "");
+    if (!allowed.has(clinicId)) continue;
+
+    const payableAmount = parseNumber(item?.payableAmount);
+    const gstPercent = parseNumber(item?.gstPercent);
+
+    if (
+      item?.payableAmount !== undefined &&
+      item?.payableAmount !== "" &&
+      (payableAmount === undefined || payableAmount < 0)
+    ) {
+      return { error: "Payable amount must be a valid non-negative number" };
+    }
+    if (
+      item?.gstPercent !== undefined &&
+      item?.gstPercent !== "" &&
+      (gstPercent === undefined || gstPercent < 0 || gstPercent > 100)
+    ) {
+      return { error: "GST % must be a number between 0 and 100" };
+    }
+
+    result.push({ clinic: clinicId, payableAmount, gstPercent });
+  }
+
+  return { value: result };
+};
+
 const getUploadedPaths = (files: Express.Multer.File[] | undefined): string[] => {
   if (!files || files.length === 0) return [];
   return files.map((file) => `/uploads/${file.filename}`);
@@ -281,6 +339,14 @@ if(clinicCount !== clinicsArray.length){
 
 }
 
+      const clinicPricingResult = parseClinicPricing(
+        rawBody.clinicPricing,
+        clinicsArray
+      );
+      if ("error" in clinicPricingResult) {
+        return res.status(400).json({ message: clinicPricingResult.error });
+      }
+
       const offerPriceValue = rawBody.offerPrice;
       if (
         offerPriceValue === undefined ||
@@ -337,6 +403,7 @@ await generateTreatmentCode();
         treatmentName: cleanTreatmentName,
         slug,
      clinic: clinicsArray,
+        clinicPricing: clinicPricingResult.value,
         description,
         shortReelUrl: cleanShortReelUrl,
       serviceCategory:
@@ -765,6 +832,28 @@ message:"Some clinics are invalid"
 // Write the parsed/validated array back — payload.clinic was still the
 // raw JSON string at this point, which Mongoose can't cast to [ObjectId].
 payload.clinic = clinicsArray;
+      }
+
+      if (payload.clinicPricing !== undefined) {
+        // Only keep pricing for clinics on the plan: the clinics sent in this
+        // request, or the plan's existing clinics if none were sent.
+        let clinicIdsForPricing: string[];
+        if (Array.isArray(payload.clinic)) {
+          clinicIdsForPricing = payload.clinic as string[];
+        } else {
+          const existing = await TreatmentPlan.findById(req.params.id, "clinic");
+          clinicIdsForPricing = (existing?.clinic || []).map((id: unknown) =>
+            String(id)
+          );
+        }
+        const clinicPricingResult = parseClinicPricing(
+          payload.clinicPricing,
+          clinicIdsForPricing
+        );
+        if ("error" in clinicPricingResult) {
+          return res.status(400).json({ message: clinicPricingResult.error });
+        }
+        payload.clinicPricing = clinicPricingResult.value;
       }
 
       if (payload.mrp !== undefined) payload.mrp = parseNumber(payload.mrp);
