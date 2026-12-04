@@ -5,6 +5,7 @@ import ClinicSubscription, { BillingCycle } from "../models/clinicSubscription";
 import ClinicSubscriptionAddon from "../models/clinicSubscriptionAddon";
 import Clinic from "../models/clinic";
 import { clinicAuth, AuthRequest } from "../middleware/authClinic";
+import { adminAuth } from "../middleware/authAdmin";
 import { resolveOverride } from "../utils/clinicSubscriptionAccess";
 
 const router = express.Router();
@@ -507,6 +508,90 @@ router.put("/admin/resume/:subscriptionId", async (req: Request, res: Response) 
 /** Admin: undo an accidental cancel — only while the paid period hasn't
  * actually lapsed yet. Re-cancels any other "active" row for the same
  * clinic first, since only one subscription should ever be active. */
+/** Admin: activate a plan for a clinic without payment (no plan yet,
+ * expired, or cancelled). Starts today; replaces any current active plan.
+ * Marked grantedByAdmin so it is not counted as revenue. */
+router.post("/admin/grant/:clinicId", adminAuth, async (req: Request, res: Response) => {
+  try {
+    const { clinicId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(clinicId)) {
+      return res.status(400).json({ message: "Invalid clinicId" });
+    }
+    const billingCycle = req.body?.billingCycle as BillingCycle;
+    if (!["monthly", "quarterly", "yearly"].includes(billingCycle)) {
+      return res.status(400).json({ message: "Choose monthly, quarterly or yearly" });
+    }
+    // Optional: what the clinic paid outside the website (blank/0 = free).
+    const rawAmount = req.body?.amount;
+    const amount =
+      rawAmount === undefined || rawAmount === null || rawAmount === ""
+        ? 0
+        : Math.round(Number(rawAmount) * 100) / 100;
+    if (!Number.isFinite(amount) || amount < 0) {
+      return res.status(400).json({ message: "Amount must be 0 or more" });
+    }
+
+    const clinic = await Clinic.exists({ _id: clinicId });
+    if (!clinic) return res.status(404).json({ message: "Clinic not found" });
+
+    const plan = await getOrCreatePlan();
+    const startDate = new Date();
+    const endDate = addMonths(startDate, CYCLE_MONTHS[billingCycle]);
+
+    await ClinicSubscription.updateMany(
+      { clinicId, status: { $in: ["active", "paused"] } },
+      { $set: { status: "cancelled" } }
+    );
+
+    const subscription = await ClinicSubscription.create({
+      clinicId,
+      planName: plan.planName,
+      billingCycle,
+      planAmount: amount,
+      addonsAmount: 0,
+      amount,
+      addons: [],
+      startDate,
+      endDate,
+      status: "active",
+      grantedByAdmin: true,
+      adminNote: String(req.body?.note || "").trim(),
+    });
+
+    res.status(201).json(subscription);
+  } catch (err: any) {
+    res.status(500).json({ message: "Failed to activate plan", error: err.message });
+  }
+});
+
+/** Admin: push an active or paused plan's expiry out by N months. */
+router.put("/admin/extend/:subscriptionId", adminAuth, async (req: Request, res: Response) => {
+  try {
+    const { subscriptionId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(subscriptionId)) {
+      return res.status(400).json({ message: "Invalid subscriptionId" });
+    }
+    const months = Math.round(Number(req.body?.months));
+    if (!Number.isFinite(months) || months < 1 || months > 36) {
+      return res.status(400).json({ message: "Extend by 1 to 36 months" });
+    }
+
+    const subscription = await ClinicSubscription.findById(subscriptionId);
+    if (!subscription) return res.status(404).json({ message: "Subscription not found" });
+    if (!["active", "paused"].includes(subscription.status)) {
+      return res.status(400).json({ message: "Only an active or paused plan can be extended" });
+    }
+    // An already-lapsed end date extends from today, not from the past.
+    const base = subscription.endDate.getTime() < Date.now() ? new Date() : subscription.endDate;
+    subscription.endDate = addMonths(base, months);
+    await subscription.save();
+
+    res.json(subscription);
+  } catch (err: any) {
+    res.status(500).json({ message: "Failed to extend plan", error: err.message });
+  }
+});
+
 router.put("/admin/reactivate/:subscriptionId", async (req: Request, res: Response) => {
   try {
     const { subscriptionId } = req.params;

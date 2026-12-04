@@ -7,6 +7,9 @@ import B2BUser from "../models/B2BUser";
 import Clinic from "../models/clinic";
 import ClinicSubscription from "../models/clinicSubscription";
 import HiringRequest from "../models/hiringRequest";
+import { attachGstBreakdown, lookupLineGst, splitGst } from "../utils/transactionGst";
+import { attachTransactionDetails, cleanGstNumber, withCategorySnapshot } from "../utils/transactionDetails";
+import DoctorOrder from "../models/doctorOrder";
 import Chat from "../models/chat";
 import Message from "../models/message";
 import Doctor from "../models/doctor";
@@ -197,6 +200,29 @@ router.get("/my/consultation-access", userAuth, async (req: UserAuthRequest, res
   }
 });
 
+/** Checkout: how much of the amount payable is GST, using each item's own
+ * GST % (prices are GST-inclusive). Display only — nothing is saved. */
+router.post("/gst-preview", async (req, res) => {
+  try {
+    const items = Array.isArray(req.body?.products) ? req.body.products.slice(0, 200) : [];
+    const lines = items.map((p: any) => ({
+      id: String(p?.id || ""),
+      price: Number(p?.price) || 0,
+      quantity: Number(p?.quantity) || 1,
+      itemType: p?.itemType,
+      clinicId: p?.clinicId,
+    }));
+    const [rates] = await lookupLineGst([{ lines }]);
+    const totalAmount = Number(req.body?.totalAmount);
+    const subtotal = lines.reduce((sum: number, l: any) => sum + l.price * l.quantity, 0);
+    res.json(
+      splitGst(lines, rates.map((r) => r.rate), Number.isFinite(totalAmount) ? totalAmount : subtotal)
+    );
+  } catch (err: any) {
+    res.status(500).json({ message: "Failed to work out GST", error: err.message });
+  }
+});
+
 /** ✅ Create new order */
 router.post("/", async (req, res) => {
   try {
@@ -216,6 +242,7 @@ router.post("/", async (req, res) => {
       razorpaySignature,
       paymentMethod,
       paymentMethodDetails,
+      buyerGstNumber,
     } = req.body;
 
     if ((!userId && !clinicId && !b2bUserId) || !products || !totalAmount || !address) {
@@ -240,15 +267,44 @@ router.post("/", async (req, res) => {
     const resolvedOwnerType =
       ownerType === "clinic" ? "clinic" : ownerType === "b2buser" ? "b2buser" : "user";
 
+    const gstNumber = cleanGstNumber(buyerGstNumber);
+    if (gstNumber === null) {
+      return res.status(400).json({ message: "Enter a valid GST number, or leave it blank" });
+    }
+
+    // Save each line's GST % and HSN code as they are right now, looked up
+    // on the server (never taken from the request). Best-effort: a lookup
+    // failure leaves them blank and Transactions falls back to the item.
+    let productsWithGst = products;
+    if (Array.isArray(products)) {
+      try {
+        const clean = products.map((p: any) => {
+          const { gstPercent: _g, hsnCode: _h, ...rest } = p || {};
+          return rest;
+        });
+        const [lineGst] = await lookupLineGst([{ lines: clean }]);
+        productsWithGst = clean.map((p: any, i: number) => ({
+          ...p,
+          gstPercent: lineGst[i].rate,
+          hsnCode: lineGst[i].hsnCode,
+        }));
+      } catch (gstErr: any) {
+        console.error("⚠️ Could not record GST on order lines:", gstErr?.message);
+      }
+    }
+
     const order = new Order({
       userId: resolvedOwnerType === "user" ? userId || undefined : undefined,
       clinicId: resolvedOwnerType === "clinic" ? clinicId || undefined : undefined,
       b2bUserId: resolvedOwnerType === "b2buser" ? b2bUserId || undefined : undefined,
       ownerType: resolvedOwnerType,
-      products,
+      products: Array.isArray(productsWithGst)
+        ? await withCategorySnapshot(productsWithGst)
+        : productsWithGst,
       totalAmount,
       couponCode: couponCode ? String(couponCode).trim().toUpperCase() : undefined,
       discountAmount: discountAmount || undefined,
+      buyerGstNumber: gstNumber || undefined,
       address,
       orderType: normalizeOrderType(orderType),
       paymentStatus: "success",
@@ -608,7 +664,10 @@ const subscriptionDisplayStatus = (sub: any): string => {
 };
 
 const fetchClinicSubscriptionTransactions = async () => {
-  const subscriptions = await ClinicSubscription.find()
+  // Admin-activated plans are revenue only when admin recorded an amount.
+  const subscriptions = await ClinicSubscription.find({
+    $or: [{ grantedByAdmin: { $ne: true } }, { amount: { $gt: 0 } }],
+  })
     .populate("clinicId", "clinicName email contactNumber")
     .sort({ createdAt: -1 })
     .lean();
@@ -636,7 +695,12 @@ const fetchClinicSubscriptionTransactions = async () => {
         : []),
     ],
     totalAmount: sub.amount,
-    paymentStatus: sub.razorpayPaymentId ? "success" : "pending",
+    paymentStatus: sub.razorpayPaymentId || sub.grantedByAdmin ? "success" : "pending",
+    razorpayPaymentId: sub.razorpayPaymentId || undefined,
+    paymentMethod: sub.grantedByAdmin ? "offline" : undefined,
+    paymentMethodDetails: sub.grantedByAdmin
+      ? `Offline — recorded by admin${sub.adminNote ? ` (${sub.adminNote})` : ""}`
+      : undefined,
     status: subscriptionDisplayStatus(sub),
     createdAt: sub.createdAt,
     category: "clinicSubscription" as const,
@@ -644,6 +708,10 @@ const fetchClinicSubscriptionTransactions = async () => {
     clinicId: sub.clinicId || null,
     b2bUserId: null,
     subscriptionMeta: {
+      planName: sub.planName,
+      addons: Array.isArray(sub.addons)
+        ? sub.addons.map((a: any) => ({ name: a.name, price: a.price }))
+        : [],
       billingCycle: sub.billingCycle,
       startDate: sub.startDate,
       endDate: sub.endDate,
@@ -670,7 +738,13 @@ const fetchHiringFeeTransactions = async () => {
       contactNumber: r.requesterPhone,
     };
     const ownerType =
-      r.requesterType === "clinic" ? "clinic" : r.requesterType === "b2buser" ? "b2buser" : "user";
+      r.requesterType === "clinic"
+        ? "clinic"
+        : r.requesterType === "b2buser"
+        ? "b2buser"
+        : r.requesterType === "doctor"
+        ? "doctor"
+        : "user";
     const amount = Number(r.payment?.amount) || 0;
     const role = r.hiringDetails?.roleRequired || "Staff";
     const members = Number(r.hiringDetails?.teamMembersRequired) || 1;
@@ -697,6 +771,7 @@ const fetchHiringFeeTransactions = async () => {
       userId: ownerType === "user" ? contact : null,
       clinicId: ownerType === "clinic" ? contact : null,
       b2bUserId: ownerType === "b2buser" ? contact : null,
+      doctorId: ownerType === "doctor" ? contact : null,
       hiringMeta: {
         requestNumber: r.requestNumber,
         requesterType: r.requesterType,
@@ -706,6 +781,54 @@ const fetchHiringFeeTransactions = async () => {
       },
     };
   });
+};
+
+/** Completed Hair/Skin online tests (user.quizReports) as transaction rows
+ * (category "onlinetest"). The tests are free, so each row is ₹0 — listed
+ * so admin can see who took which test, when, and open the report. */
+const fetchOnlineTestTransactions = async () => {
+  const users = await User.find({ "quizReports.0": { $exists: true } })
+    .select("name email contactNo quizReports")
+    .lean();
+
+  return users.flatMap((u: any) =>
+    (u.quizReports || []).map((r: any) => {
+      const testLabel = r.testType === "skin" ? "Skin test" : "Hair test";
+      return {
+        _id: String(r._id || r.reportId),
+        orderType: "online-test",
+        ownerType: "user",
+        products: [
+          {
+            id: r.reportId,
+            name: `${testLabel}${r.profileTitle ? ` — ${r.profileTitle}` : ""}`,
+            quantity: 1,
+            price: 0,
+            itemType: "online-test",
+          },
+        ],
+        totalAmount: 0,
+        paymentStatus: "free",
+        paymentMethod: "free",
+        paymentMethodDetails: "Free online test",
+        status: "Completed",
+        createdAt: r.completedAt || r.createdAt,
+        category: "onlinetest" as const,
+        userId: { _id: String(u._id), name: u.name, email: u.email, contactNo: u.contactNo },
+        clinicId: null,
+        b2bUserId: null,
+        onlineTestMeta: {
+          reportId: r.reportId,
+          testType: r.testType,
+          startedAt: r.startedAt,
+          completedAt: r.completedAt,
+          result: r.profileTitle,
+          mainConcerns: r.mainConcerns || [],
+          reportUrl: r.fileUrl,
+        },
+      };
+    })
+  );
 };
 
 /** ✅ ADMIN: Transactions report — every order tagged with a derived
@@ -745,14 +868,64 @@ router.get("/admin/transactions", async (_req, res) => {
       : [];
     const b2bUserMap = new Map(b2bUsers.map((u) => [String(u._id), u]));
 
+    // Doctors' purchases live in their own collection.
+    const doctorOrders = await DoctorOrder.find()
+      .populate("doctorId", "title firstName lastName email phone")
+      .sort({ createdAt: -1 });
+
+    // Orders only store the code; look up the coupon's ID and name for the
+    // Coupon ID / Coupon Name columns. A coupon deleted since keeps its code.
+    const couponCodes = Array.from(
+      new Set(
+        [...orders, ...doctorOrders]
+          .map((order) => String((order as any).couponCode || "").trim().toUpperCase())
+          .filter(Boolean)
+      )
+    );
+    const coupons = couponCodes.length
+      ? await Coupon.find({ couponCode: { $in: couponCodes } })
+          .select("couponId couponName couponCode")
+          .lean()
+      : [];
+    const couponMap = new Map(coupons.map((c: any) => [String(c.couponCode).toUpperCase(), c]));
+
     const withCategory = orders.map((order) => {
       const plain = order.toObject();
       const category = categorizeOrder(plain);
       const rawB2bUserId = (order as any).b2bUserId;
+      const code = String(plain.couponCode || "").trim().toUpperCase();
+      const coupon: any = code ? couponMap.get(code) : null;
       return {
         ...plain,
         b2bUserId: rawB2bUserId ? b2bUserMap.get(String(rawB2bUserId)) || null : null,
         category,
+        couponId: coupon?.couponId || null,
+        couponName: coupon?.couponName || null,
+      };
+    });
+
+    const doctorRows = doctorOrders.map((order) => {
+      const plain: any = order.toObject();
+      const d: any = plain.doctorId;
+      const code = String(plain.couponCode || "").trim().toUpperCase();
+      const coupon: any = code ? couponMap.get(code) : null;
+      return {
+        ...plain,
+        ownerType: "doctor",
+        userId: null,
+        clinicId: null,
+        b2bUserId: null,
+        doctorId: d
+          ? {
+              _id: String(d._id),
+              name: [d.title, d.firstName, d.lastName].filter(Boolean).join(" "),
+              email: d.email,
+              contactNo: d.phone,
+            }
+          : null,
+        category: categorizeOrder({ ...plain, ownerType: "doctor", b2bUserId: null }),
+        couponId: coupon?.couponId || null,
+        couponName: coupon?.couponName || null,
       };
     });
 
@@ -804,7 +977,7 @@ router.get("/admin/transactions", async (_req, res) => {
       const doctorIdsFromChats = Array.from(new Set(chats.map((c) => String(c.doctorId))));
       const doctors = doctorIdsFromChats.length
         ? await Doctor.find({ _id: { $in: doctorIdsFromChats } }).select(
-            "title firstName lastName"
+            "title firstName lastName doctorCode"
           )
         : [];
       const doctorMap = new Map(doctors.map((d: any) => [String(d._id), d]));
@@ -850,6 +1023,8 @@ router.get("/admin/transactions", async (_req, res) => {
           const doctor = doctorMap.get(String(chat.doctorId));
           const prescription = latestPrescriptionByChat.get(String(chat._id));
           return {
+            doctorId: doctor?._id ? String(doctor._id) : null,
+            doctorCode: doctor?.doctorCode || null,
             doctorName: doctor
               ? [doctor.title, doctor.firstName, doctor.lastName].filter(Boolean).join(" ")
               : null,
@@ -870,12 +1045,20 @@ router.get("/admin/transactions", async (_req, res) => {
 
     const subscriptionTransactions = await fetchClinicSubscriptionTransactions();
     const hiringFeeTransactions = await fetchHiringFeeTransactions();
+    const onlineTestTransactions = await fetchOnlineTestTransactions();
 
-    const combined = [...withCategory, ...subscriptionTransactions, ...hiringFeeTransactions].sort(
+    const combined = [
+      ...withCategory,
+      ...doctorRows,
+      ...subscriptionTransactions,
+      ...hiringFeeTransactions,
+      ...onlineTestTransactions,
+    ].sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
     );
 
-    res.status(200).json(combined);
+    const withGst = await attachGstBreakdown(combined as any[]);
+    res.status(200).json(await attachTransactionDetails(withGst));
   } catch (err: any) {
     console.error("❌ Error fetching transactions:", err.message);
     res.status(500).json({ message: "Failed to fetch transactions", error: err.message });

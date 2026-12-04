@@ -1,10 +1,13 @@
 import mongoose, { Schema, model, models, HydratedDocument } from "mongoose";
+import { addCategoryCode } from "../utils/categoryCode";
 
 /* ================= INTERFACE ================= */
 export interface IB2BCategory {
   _id?: string;
   name: string;
   imageUrl: string;
+  // Readable ID, e.g. B2BCat-202608-1 (auto-generated).
+  code?: string;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -19,6 +22,8 @@ const B2BCategorySchema = new Schema<B2BCategoryDocument>(
   },
   { timestamps: true }
 );
+
+addCategoryCode(B2BCategorySchema, "B2BCat");
 
 /* ================= MODEL ================= */
 const B2BCategoryModel =

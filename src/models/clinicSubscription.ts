@@ -23,6 +23,9 @@ export interface IClinicSubscription extends Document {
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
   razorpaySignature?: string;
+  // Set when admin activated/extended this plan without a payment.
+  grantedByAdmin?: boolean;
+  adminNote?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -54,6 +57,8 @@ const ClinicSubscriptionSchema = new Schema<IClinicSubscription>(
     razorpayOrderId: { type: String, trim: true },
     razorpayPaymentId: { type: String, trim: true },
     razorpaySignature: { type: String, trim: true },
+    grantedByAdmin: { type: Boolean, default: false },
+    adminNote: { type: String, trim: true, default: "" },
   },
   { timestamps: true }
 );

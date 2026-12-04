@@ -56,10 +56,18 @@ export interface IOrder extends Document {
     clinicId?: string;
     clinicName?: string;
     clinicAddress?: string;
+    gstPercent?: number;
+    hsnCode?: string;
+    categories?: { id?: string | null; name: string }[];
+    categoryKind?: string;
+    itemCode?: string;
+    mrp?: number;
   }[];
   totalAmount: number;
   couponCode?: string;
   discountAmount?: number;
+  // Optional GSTIN the buyer entered at checkout (for a GST invoice).
+  buyerGstNumber?: string;
   address: {
     type: string;
     address: string;
@@ -136,6 +144,13 @@ const OrderSchema = new Schema<IOrder>(
         clinicId: { type: String },
         clinicName: { type: String },
         clinicAddress: { type: String },
+        // Snapshotted at purchase so later product edits/deletes don't change it.
+        gstPercent: { type: Number, min: 0, max: 100 },
+        hsnCode: { type: String },
+        categories: [{ _id: false, id: { type: String }, name: { type: String } }],
+        categoryKind: { type: String },
+        itemCode: { type: String },
+        mrp: { type: Number, min: 0 },
       },
     ],
     totalAmount: {
@@ -144,6 +159,7 @@ const OrderSchema = new Schema<IOrder>(
     },
     couponCode: { type: String, trim: true, uppercase: true },
     discountAmount: { type: Number, min: 0 },
+    buyerGstNumber: { type: String, trim: true, uppercase: true },
     address: {
       type: {
         type: String,

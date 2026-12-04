@@ -3,6 +3,9 @@ import mongoose from "mongoose";
 import DoctorOrder from "../models/doctorOrder";
 import Doctor from "../models/doctor";
 import { sendMail } from "../utils/email";
+import { lookupLineGst } from "../utils/transactionGst";
+import { cleanGstNumber, withCategorySnapshot } from "../utils/transactionDetails";
+import Coupon from "../models/coupon";
 import {
   buildOrderConfirmationEmail,
   buildOrderCancellationEmail,
@@ -78,6 +81,9 @@ router.post("/", async (req, res) => {
       razorpayOrderId,
       razorpayPaymentId,
       razorpaySignature,
+      couponCode,
+      discountAmount,
+      buyerGstNumber,
     } = req.body;
 
     if (!doctorId || !products || !totalAmount || !address) {
@@ -88,11 +94,40 @@ router.post("/", async (req, res) => {
       return res.status(400).json({ message: "Invalid doctorId" });
     }
 
+    const gstNumber = cleanGstNumber(buyerGstNumber);
+    if (gstNumber === null) {
+      return res.status(400).json({ message: "Enter a valid GST number, or leave it blank" });
+    }
+
+    // Save each line's GST % and HSN code as they are now (server lookup).
+    let productsWithGst = products;
+    if (Array.isArray(products)) {
+      try {
+        const clean = products.map((p: any) => {
+          const { gstPercent: _g, hsnCode: _h, ...rest } = p || {};
+          return rest;
+        });
+        const [lineGst] = await lookupLineGst([{ lines: clean }]);
+        productsWithGst = clean.map((p: any, i: number) => ({
+          ...p,
+          gstPercent: lineGst[i].rate,
+          hsnCode: lineGst[i].hsnCode,
+        }));
+      } catch (gstErr: any) {
+        console.error("⚠️ Could not record GST on doctor order lines:", gstErr?.message);
+      }
+    }
+
     const order = new DoctorOrder({
       doctorId,
       ownerType: "doctor",
-      products,
+      products: Array.isArray(productsWithGst)
+        ? await withCategorySnapshot(productsWithGst)
+        : productsWithGst,
       totalAmount,
+      couponCode: couponCode ? String(couponCode).trim().toUpperCase() : undefined,
+      discountAmount: discountAmount || undefined,
+      buyerGstNumber: gstNumber || undefined,
       address,
       orderType: normalizeOrderType(orderType),
       paymentStatus: "success",
@@ -102,6 +137,12 @@ router.post("/", async (req, res) => {
     });
 
     const savedOrder = await order.save();
+
+    if (savedOrder.couponCode) {
+      Coupon.updateOne({ couponCode: savedOrder.couponCode }, { $inc: { timesUsed: 1 } }).catch(
+        (err) => console.error("Failed to record coupon usage:", err)
+      );
+    }
 
     // Booking-confirmation email — best-effort, never blocks the response.
     Doctor.findById(savedOrder.doctorId)

@@ -11,8 +11,17 @@ export interface IDoctorOrder extends Document {
     price: number;
     image?: string;
     itemType?: "product" | "treatment";
+    gstPercent?: number;
+    hsnCode?: string;
+    categories?: { id?: string | null; name: string }[];
+    categoryKind?: string;
+    itemCode?: string;
+    mrp?: number;
   }[];
   totalAmount: number;
+  couponCode?: string;
+  discountAmount?: number;
+  buyerGstNumber?: string;
   address: {
     type: string;
     address: string;
@@ -54,12 +63,21 @@ const DoctorOrderSchema = new Schema<IDoctorOrder>(
         price: { type: Number, required: true },
         image: { type: String },
         itemType: { type: String, enum: ["product", "treatment"], default: "product" },
+        gstPercent: { type: Number, min: 0, max: 100 },
+        hsnCode: { type: String },
+        categories: [{ _id: false, id: { type: String }, name: { type: String } }],
+        categoryKind: { type: String },
+        itemCode: { type: String },
+        mrp: { type: Number, min: 0 },
       },
     ],
     totalAmount: {
       type: Number,
       required: true,
     },
+    couponCode: { type: String, trim: true, uppercase: true },
+    discountAmount: { type: Number, min: 0 },
+    buyerGstNumber: { type: String, trim: true, uppercase: true },
     address: {
       type: {
         type: String,
