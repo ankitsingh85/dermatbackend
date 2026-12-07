@@ -13,6 +13,8 @@
  */
 import mongoose from "mongoose";
 import Order, { IOrderShipment, IShipmentEvent } from "../models/order";
+import DoctorOrder from "../models/doctorOrder";
+import Doctor from "../models/doctor";
 import User from "../models/user";
 import Clinic from "../models/clinic";
 import B2BUser from "../models/B2BUser";
@@ -93,7 +95,24 @@ export const getShippingIneligibilityReason = (order: any): string | null => {
 
 const digitsOnly = (value: unknown) => String(value ?? "").replace(/\D/g, "");
 
+/** Orders live in two collections: Order (users, clinics, B2B users) and
+ * DoctorOrder. Order ids are unique ObjectIds, so look in both. */
+export const findShippableOrder = async (orderId: string) =>
+  (await Order.findById(orderId)) || (await DoctorOrder.findById(orderId));
+
 const resolveBuyer = async (order: any) => {
+  if (order.ownerType === "doctor" && order.doctorId) {
+    const doctor: any = await Doctor.findById(order.doctorId)
+      .select("firstName lastName email phone")
+      .lean();
+    return doctor
+      ? {
+          name: `${doctor.firstName || ""} ${doctor.lastName || ""}`.trim(),
+          email: doctor.email,
+          phone: doctor.phone,
+        }
+      : null;
+  }
   if (order.ownerType === "clinic" && order.clinicId) {
     const clinic: any = await Clinic.findById(order.clinicId)
       .select("clinicName email contactNumber")
@@ -285,7 +304,7 @@ export const createShipmentForOrder = async (
     throw new ShiprocketError("Shiprocket is not configured on the server", 500);
   }
 
-  const order: any = await Order.findById(orderId);
+  const order: any = await findShippableOrder(orderId);
   const reason = getShippingIneligibilityReason(order);
   if (reason) throw new ShiprocketError(reason, 400);
 
@@ -454,7 +473,7 @@ export const autoCreateShipmentIfEligible = async (orderId: string) => {
   try {
     if (String(process.env.SHIPROCKET_AUTO_CREATE).toLowerCase() !== "true") return;
     if (!isShiprocketConfigured()) return;
-    const order = await Order.findById(orderId).lean();
+    const order: any = await findShippableOrder(orderId);
     if (getShippingIneligibilityReason(order)) return;
     await createShipmentForOrder(orderId);
   } catch (err) {
@@ -526,7 +545,8 @@ export const applyShiprocketWebhook = async (payload: any) => {
   if (Number.isFinite(srOrderId) && srOrderId > 0) or.push({ "shipment.srOrderId": srOrderId });
   if (!or.length) return null;
 
-  const order: any = await Order.findOne({ $or: or });
+  const order: any =
+    (await Order.findOne({ $or: or })) || (await DoctorOrder.findOne({ $or: or }));
   if (!order) return null;
 
   const shipment = ensureShipment(order);

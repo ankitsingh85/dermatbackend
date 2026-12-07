@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from "mongoose";
+import { IOrderShipment, OrderShipmentSchema } from "./order";
 
 export interface IDoctorOrder extends Document {
   doctorId: mongoose.Types.ObjectId;
@@ -31,6 +32,8 @@ export interface IDoctorOrder extends Document {
   razorpayPaymentId?: string;
   razorpaySignature?: string;
   status?: "Pending" | "Shipped" | "Delivered" | "Cancelled";
+  // Courier shipment (Shiprocket) for physical product orders.
+  shipment?: IOrderShipment;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -99,6 +102,7 @@ const DoctorOrderSchema = new Schema<IDoctorOrder>(
       enum: ["Pending", "Shipped", "Delivered", "Cancelled"],
       default: "Pending",
     },
+    shipment: { type: OrderShipmentSchema, required: false },
   },
   { timestamps: true }
 );

@@ -6,6 +6,7 @@ import { sendMail } from "../utils/email";
 import { lookupLineGst } from "../utils/transactionGst";
 import { cleanGstNumber, withCategorySnapshot } from "../utils/transactionDetails";
 import Coupon from "../models/coupon";
+import { autoCreateShipmentIfEligible, cancelShipmentForOrder } from "../utils/shipmentService";
 import {
   buildOrderConfirmationEmail,
   buildOrderCancellationEmail,
@@ -138,6 +139,10 @@ router.post("/", async (req, res) => {
 
     const savedOrder = await order.save();
 
+    // Hand physical product orders to Shiprocket in the background — never
+    // blocks or fails the order; errors are kept on order.shipment.error.
+    autoCreateShipmentIfEligible(String(savedOrder._id));
+
     if (savedOrder.couponCode) {
       Coupon.updateOne({ couponCode: savedOrder.couponCode }, { $inc: { timesUsed: 1 } }).catch(
         (err) => console.error("Failed to record coupon usage:", err)
@@ -230,10 +235,19 @@ router.put("/:orderId/status", async (req, res) => {
     const order = await DoctorOrder.findById(orderId);
     if (!order) return res.status(404).json({ message: "Doctor order not found" });
 
+    let shipmentWarning: string | undefined;
+    if (status === "Cancelled" && (order as any).shipment?.srOrderId) {
+      try {
+        await cancelShipmentForOrder(order);
+      } catch (shipErr: any) {
+        shipmentWarning = `Order cancelled, but the Shiprocket shipment could not be cancelled: ${shipErr?.message || "unknown error"}`;
+      }
+    }
+
     order.status = status;
     await order.save();
 
-    res.status(200).json({ message: "Doctor order status updated", order });
+    res.status(200).json({ message: shipmentWarning || "Doctor order status updated", order, ...(shipmentWarning ? { shipmentWarning } : {}) });
   } catch (err: any) {
     console.error("Doctor order status error:", err.message);
     res.status(500).json({ message: "Failed to update doctor order status", error: err.message });
@@ -266,6 +280,24 @@ router.put("/:orderId/cancel", async (req, res) => {
     }
     if (order.status === "Delivered") {
       return res.status(400).json({ message: "A delivered order cannot be cancelled" });
+    }
+
+    if (order.status === "Shipped") {
+      return res.status(400).json({
+        message:
+          "This order has already been shipped and can't be cancelled here. Please contact our support team.",
+      });
+    }
+    if ((order as any).shipment?.srOrderId) {
+      try {
+        await cancelShipmentForOrder(order);
+      } catch (shipErr: any) {
+        console.error("Shiprocket cancel failed:", shipErr?.message);
+        return res.status(400).json({
+          message:
+            "This order is already with the courier and can't be cancelled here. Please contact our support team.",
+        });
+      }
     }
 
     order.status = "Cancelled";

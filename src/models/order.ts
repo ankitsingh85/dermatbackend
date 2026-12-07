@@ -35,6 +35,45 @@ export interface IOrderShipment {
   history?: IShipmentEvent[];
 }
 
+/** Shared by Order and DoctorOrder. */
+export const OrderShipmentSchema = new Schema<IOrderShipment>(
+  {
+    provider: { type: String, enum: ["shiprocket"], default: "shiprocket" },
+    channelOrderId: String,
+    srOrderId: Number,
+    shipmentId: Number,
+    awbCode: String,
+    courierId: Number,
+    courierName: String,
+    status: String,
+    labelUrl: String,
+    invoiceUrl: String,
+    trackingUrl: String,
+    pickupScheduledDate: String,
+    pickupTokenNumber: String,
+    etd: String,
+    weightKg: Number,
+    lengthCm: Number,
+    breadthCm: Number,
+    heightCm: Number,
+    attempts: { type: Number, default: 0 },
+    error: String,
+    createdAt: Date,
+    deliveredAt: Date,
+    lastSyncedAt: Date,
+    history: [
+      {
+        _id: false,
+        status: String,
+        activity: String,
+        location: String,
+        date: Date,
+      },
+    ],
+  },
+  { _id: false }
+);
+
 export interface IOrder extends Document {
   userId?: mongoose.Types.ObjectId;
   clinicId?: mongoose.Types.ObjectId;
@@ -175,43 +214,7 @@ const OrderSchema = new Schema<IOrder>(
       pincode: { type: String, trim: true },
     },
     shipment: {
-      type: new Schema<IOrderShipment>(
-        {
-          provider: { type: String, enum: ["shiprocket"], default: "shiprocket" },
-          channelOrderId: String,
-          srOrderId: Number,
-          shipmentId: Number,
-          awbCode: String,
-          courierId: Number,
-          courierName: String,
-          status: String,
-          labelUrl: String,
-          invoiceUrl: String,
-          trackingUrl: String,
-          pickupScheduledDate: String,
-          pickupTokenNumber: String,
-          etd: String,
-          weightKg: Number,
-          lengthCm: Number,
-          breadthCm: Number,
-          heightCm: Number,
-          attempts: { type: Number, default: 0 },
-          error: String,
-          createdAt: Date,
-          deliveredAt: Date,
-          lastSyncedAt: Date,
-          history: [
-            {
-              _id: false,
-              status: String,
-              activity: String,
-              location: String,
-              date: Date,
-            },
-          ],
-        },
-        { _id: false }
-      ),
+      type: OrderShipmentSchema,
       required: false,
     },
     paymentStatus: {

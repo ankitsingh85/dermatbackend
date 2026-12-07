@@ -18,6 +18,7 @@ import {
   pickupLocationName,
   shippingDefaults,
   syncShipmentTracking,
+  findShippableOrder,
 } from "../utils/shipmentService";
 
 const router = express.Router();
@@ -40,7 +41,7 @@ const sendError = (res: Response, err: unknown, fallback: string) => {
 
 const loadOrder = async (orderId: string) => {
   if (!mongoose.Types.ObjectId.isValid(orderId)) return null;
-  return Order.findById(orderId);
+  return findShippableOrder(orderId);
 };
 
 const parsePositive = (value: unknown) => {
@@ -187,7 +188,9 @@ router.get("/orders/:orderId/track", optionalAdminAuth, async (req: AdminAuthReq
       const userId = req.headers["x-user-id"] as string;
       const clinicId = req.headers["x-clinic-id"] as string;
       const b2bUserId = req.headers["x-b2buser-id"] as string;
+      const doctorId = req.headers["x-doctor-id"] as string;
       const isOwner =
+        (doctorId && String(order.doctorId) === String(doctorId)) ||
         (userId && String(order.userId) === String(userId)) ||
         (clinicId && String(order.clinicId) === String(clinicId)) ||
         (b2bUserId && String(order.b2bUserId) === String(b2bUserId));
