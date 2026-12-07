@@ -21,6 +21,33 @@ import {
 } from "../utils/clinicAddresses";
 import { sendMail } from "../utils/email";
 import { generateNextClinicCuc } from "../utils/clinicCuc";
+import {
+  adminAuth,
+  optionalAdminAuth,
+  type AdminAuthRequest,
+} from "../middleware/authAdmin";
+
+// Fields only an admin may change — stripped from clinic-submitted edits.
+const CLINIC_LOCKED_FIELDS = [
+  "approvalStatus", "rejectionReason", "approvedAt", "pendingUpdate",
+  "verifiedBadge", "verifiedBadgeOverride", "leadAccessOverride",
+  "callButtonOverride", "isActive", "isRecommended", "recommended",
+  "convertedFromB2BUserId", "password", "cuc", "_id",
+];
+
+// Compare values loosely so "" / null / undefined and "5" / 5 count as equal.
+const sameValue = (a: any, b: any) => {
+  const norm = (v: any): string => {
+    if (v === undefined || v === null || v === "") return "";
+    if (typeof v === "object" && (v as any)._bsontype) return String(v);
+    if (typeof v === "object" && (v as any)._id && (v as any).name && !Array.isArray(v)) return String((v as any)._id);
+    if (typeof v === "object") {
+      try { return JSON.stringify(JSON.parse(JSON.stringify(v)), (k, x) => (k === "_id" ? undefined : x)); } catch { return String(v); }
+    }
+    return String(v);
+  };
+  return norm(a) === norm(b);
+};
 const router = express.Router();
 /* ================= LOCATION HELPERS ================= */
 
@@ -834,7 +861,7 @@ router.get("/", async (req, res) => {
     if (lightMode) {
       const clinics = await Clinic.find()
         .select(
-          "cuc clinicName slug clinicType ownerName website contactNumber whatsapp email dermaCategory address city services sector pincode mapLink clinicStatus verifiedBadge isActive isRecommended recommendedOrder doctors workingHours clinicLogo bannerImage rateCard specialOffers photos certifications video licenseNo experience treatmentsAvailable availableServices consultationFee bookingMode clinicDescription instagram linkedin facebook standardPlanLink latitude longitude gstNumber addresses approvalStatus rejectionReason approvedAt createdAt updatedAt"
+          "cuc clinicName slug clinicType ownerName website contactNumber whatsapp email dermaCategory address city services sector pincode mapLink clinicStatus verifiedBadge isActive isRecommended recommendedOrder doctors workingHours clinicLogo bannerImage rateCard specialOffers photos certifications video licenseNo experience treatmentsAvailable availableServices consultationFee bookingMode clinicDescription instagram linkedin facebook standardPlanLink latitude longitude gstNumber addresses approvalStatus rejectionReason approvedAt pendingUpdate updateReview createdAt updatedAt"
         )
         .populate("dermaCategory", "name")
         .lean();
@@ -974,6 +1001,7 @@ router.put("/:id/recommend", async (req, res) => {
 /* ================= UPDATE CLINIC ================= */
 router.put(
   "/:id",
+  optionalAdminAuth,
   upload.fields([
     { name: "clinicLogo", maxCount: 1 },
     { name: "bannerImage", maxCount: 1 },
@@ -982,7 +1010,7 @@ router.put(
     { name: "photos", maxCount: 10 },
     { name: "certifications", maxCount: 5 },
   ]),
-  async (req, res) => {
+  async (req: AdminAuthRequest, res: Response) => {
   try {
     const existingClinic = await Clinic.findById(req.params.id);
     if (!existingClinic) {
@@ -1061,9 +1089,7 @@ router.put(
       : String(req.body?.address || "").trim() || existingClinic.address || "";
     const updateLocation = extractLatLngFromMapLink(req.body.mapLink);
 
-    const updated = await Clinic.findByIdAndUpdate(
-      req.params.id,
-      {
+    const updateDoc: Record<string, any> = {
         ...req.body,
         address: nextAddressText,
         ...(hasAddressesField || nextAddresses.length
@@ -1103,9 +1129,51 @@ router.put(
         ...(hasOwn(req.body, "certifications") || uploadedCertifications.length
           ? { certifications: parsedCertificationsMerged }
           : {}),
-      },
-      { new: true }
-    ).populate("dermaCategory", "name");
+    };
+
+    if (!req.admin) {
+      // Clinic (or any non-admin) edit: never applied directly. Strip
+      // fields only an admin may set, then park the rest for approval.
+      for (const key of CLINIC_LOCKED_FIELDS) delete updateDoc[key];
+      delete updateDoc.slug; // recomputed when the admin approves
+      const changedFields = Object.keys(updateDoc).filter((key) => {
+        return !sameValue(updateDoc[key], (existingClinic as any)[key]);
+      });
+      if (!changedFields.length) {
+        const same = await Clinic.findById(req.params.id).populate("dermaCategory", "name");
+        return res.json(same);
+      }
+      const previous = (existingClinic as any).pendingUpdate;
+      const mergedData =
+        previous?.status === "pending" ? { ...(previous.data || {}), ...updateDoc } : updateDoc;
+      const mergedFields = Array.from(
+        new Set([...(previous?.status === "pending" ? previous.fields || [] : []), ...changedFields])
+      );
+      const withPending = await Clinic.findByIdAndUpdate(
+        req.params.id,
+        {
+          $set: {
+            pendingUpdate: {
+              data: mergedData,
+              fields: mergedFields,
+              requestedAt: new Date(),
+              status: "pending",
+              rejectionReason: "",
+            },
+          },
+        },
+        { new: true }
+      ).populate("dermaCategory", "name");
+      return res.json({
+        ...(withPending ? withPending.toObject() : {}),
+        pendingApproval: true,
+        message: "Your changes were sent to the admin for approval. They will appear once approved.",
+      });
+    }
+
+    const updated = await Clinic.findByIdAndUpdate(req.params.id, updateDoc, {
+      new: true,
+    }).populate("dermaCategory", "name");
 
     res.json(updated);
   } catch (err) {
@@ -1113,6 +1181,116 @@ router.put(
   }
   }
 );
+
+/* ================= PENDING PROFILE-CHANGE COUNT (admin notification) ================= */
+router.get("/pending-updates/summary", adminAuth, async (_req, res) => {
+  try {
+    const rows = await Clinic.find({ "pendingUpdate.status": "pending" })
+      .select("clinicName pendingUpdate.requestedAt pendingUpdate.fields")
+      .sort({ "pendingUpdate.requestedAt": -1 })
+      .limit(20)
+      .lean();
+    res.json({
+      count: rows.length,
+      latest: rows.map((c: any) => ({
+        _id: c._id,
+        clinicName: c.clinicName,
+        requestedAt: c.pendingUpdate?.requestedAt,
+        fields: c.pendingUpdate?.fields || [],
+      })),
+    });
+  } catch {
+    res.status(500).json({ message: "Failed to load pending clinic changes" });
+  }
+});
+
+/* ================= APPROVE / REJECT CLINIC PROFILE CHANGES ================= */
+router.patch("/:id/approve-update", adminAuth, async (req, res) => {
+  try {
+    const clinic = await Clinic.findById(req.params.id);
+    const pending = (clinic as any)?.pendingUpdate;
+    if (!clinic || !pending || pending.status !== "pending") {
+      return res.status(404).json({ message: "No pending changes for this clinic" });
+    }
+    const data: Record<string, any> = { ...(pending.data || {}) };
+    for (const key of CLINIC_LOCKED_FIELDS) delete data[key];
+    if (typeof data.clinicName === "string" && data.clinicName.trim()) {
+      data.slug = await buildUniqueClinicSlug(data.clinicName, clinic._id.toString());
+    }
+    const updated = await Clinic.findByIdAndUpdate(
+      req.params.id,
+      {
+        $set: {
+          ...data,
+          updateReview: {
+            status: "approved",
+            at: new Date(),
+            reason: "",
+            fields: pending.fields || [],
+            requestedAt: pending.requestedAt,
+          },
+        },
+        $unset: { pendingUpdate: "" },
+      },
+      { new: true }
+    ).populate("dermaCategory", "name");
+    if (clinic.email) {
+      sendMail(
+        clinic.email,
+        "Your clinic profile changes were approved",
+        `The changes you made to your clinic "${clinic.clinicName}" profile have been approved and are now live.`
+      ).catch((err) => console.error("Failed to send update approval email:", err));
+    }
+    res.json({ message: "Clinic changes approved", clinic: updated });
+  } catch (err) {
+    res.status(500).json({ message: "Failed to approve clinic changes" });
+  }
+});
+
+router.patch("/:id/reject-update", adminAuth, async (req, res) => {
+  try {
+    const clinic = await Clinic.findById(req.params.id);
+    const pending = (clinic as any)?.pendingUpdate;
+    if (!clinic || !pending || pending.status !== "pending") {
+      return res.status(404).json({ message: "No pending changes for this clinic" });
+    }
+    const reason = String(req.body?.reason ?? "").trim();
+    const updated = await Clinic.findByIdAndUpdate(
+      req.params.id,
+      {
+        $set: {
+          pendingUpdate: {
+            data: {},
+            fields: pending.fields || [],
+            requestedAt: pending.requestedAt,
+            status: "rejected",
+            rejectionReason: reason,
+          },
+          updateReview: {
+            status: "rejected",
+            at: new Date(),
+            reason,
+            fields: pending.fields || [],
+            requestedAt: pending.requestedAt,
+          },
+        },
+      },
+      { new: true }
+    ).populate("dermaCategory", "name");
+    if (clinic.email) {
+      sendMail(
+        clinic.email,
+        "Your clinic profile changes were not approved",
+        `The changes you requested for your clinic "${clinic.clinicName}" profile were not approved.${
+          reason ? ` Reason: ${reason}.` : ""
+        } Your existing profile stays unchanged.`
+      ).catch((err) => console.error("Failed to send update rejection email:", err));
+    }
+    res.json({ message: "Clinic changes rejected", clinic: updated });
+  } catch (err) {
+    res.status(500).json({ message: "Failed to reject clinic changes" });
+  }
+});
 
 /* ================= APPROVE CLINIC REGISTRATION ================= */
 router.patch("/:id/approve", async (req, res) => {

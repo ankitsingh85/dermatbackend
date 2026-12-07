@@ -33,9 +33,30 @@ export const ADMIN_MODULES = [
   "coupon",
   "clinicSubscription",
   "clinicService",
-  // Groups the "OTHERS" sidebar dropdown (Top Products, Offers,
-  // Featured Section, Shorts, Hiring Requests) under a single permission toggle.
-  "others",
+  "recommendedClinic",
+  "topProduct",
+  "productOffer",
+  "treatmentOffer",
+  "couponOffer",
+  "featuredSection",
+  "b2bFeaturedSection",
+  "latestShorts",
+  "treatmentShorts",
+  "supportTickets",
+  "transactions",
+  "shipments",
+  "treatmentCommission",
+  "b2bOffers",
+  "enquiries",
+] as const;
+
+// Old single "others" toggle that these modules were grouped under.
+// Kept only so existing admins can be migrated (see migrateAdminPermissions).
+export const LEGACY_OTHERS_MODULE = "others";
+export const OTHERS_SPLIT_MODULES = [
+  "topProduct","productOffer","treatmentOffer","couponOffer","featuredSection",
+  "b2bFeaturedSection","latestShorts","treatmentShorts","supportTickets",
+  "transactions","shipments","treatmentCommission",
 ] as const;
 
 export type AdminModule = (typeof ADMIN_MODULES)[number];
@@ -63,7 +84,21 @@ export const ADMIN_MODULE_LABELS: Record<string, string> = {
   coupon: "Coupon",
   clinicSubscription: "Clinic Subscription Plan",
   clinicService: "Clinic Services",
-  others: "Others (Top Products, Offers, Featured Section, Shorts, Hiring Requests)",
+  recommendedClinic: "Recommended Clinic",
+  topProduct: "Top Products",
+  productOffer: "Product Offer",
+  treatmentOffer: "Treatment Offer",
+  couponOffer: "Coupon Offer",
+  featuredSection: "Featured Section",
+  b2bFeaturedSection: "B2B Featured Section",
+  latestShorts: "Latest Shorts",
+  treatmentShorts: "Treatment Shorts",
+  supportTickets: "Hiring & Support Tickets",
+  transactions: "Transactions",
+  shipments: "Shipments (Shiprocket)",
+  treatmentCommission: "Treatment Commission",
+  b2bOffers: "B2B Offers",
+  enquiries: "B2B Enquiries",
 };
 
 export interface IAdminPermission {
@@ -162,6 +197,46 @@ export const normalizePermissions = (value: unknown): IAdminPermission[] => {
     (module) =>
       byModule.get(module) || { module, view: false, create: false, delete: false }
   );
+};
+
+/* One-time/idempotent migration: admins saved before these modules existed
+   only have the old grouped "others" toggle. Copy it to each split module
+   (and recommendedClinic inherits "clinic") so nobody loses access, then
+   make sure every admin has a row for every current module. */
+export const migrateAdminPermissions = async (): Promise<number> => {
+  const Admin = mongoose.models.Admin;
+  const expected = new Set<string>(ADMIN_MODULES);
+  const admins = await Admin.find({ role: { $ne: "superadmin" } }).select("permissions");
+  let changed = 0;
+  for (const admin of admins as any[]) {
+    const current: IAdminPermission[] = admin.permissions || [];
+    const have = new Set(current.map((p) => p.module));
+    const needs =
+      have.has(LEGACY_OTHERS_MODULE) ||
+      ADMIN_MODULES.some((m) => !have.has(m)) ||
+      current.some((p) => !expected.has(p.module));
+    if (!needs) continue;
+    const byModule = new Map(current.map((p) => [p.module, p]));
+    const others = byModule.get(LEGACY_OTHERS_MODULE);
+    const clinic = byModule.get("clinic");
+    const next = ADMIN_MODULES.map((m) => {
+      const existing = byModule.get(m);
+      if (existing) return { module: m, view: !!existing.view, create: !!existing.create, delete: !!existing.delete };
+      const src = (OTHERS_SPLIT_MODULES as readonly string[]).includes(m)
+        ? others
+        : m === "recommendedClinic"
+        ? clinic
+        : m === "b2bOffers"
+        ? byModule.get("couponOffer")
+        : m === "enquiries"
+        ? byModule.get("supportTickets")
+        : undefined;
+      return { module: m, view: !!src?.view, create: !!src?.create, delete: !!src?.delete };
+    });
+    await Admin.updateOne({ _id: admin._id }, { $set: { permissions: next } });
+    changed++;
+  }
+  return changed;
 };
 
 /* ================= SCHEMA ================= */

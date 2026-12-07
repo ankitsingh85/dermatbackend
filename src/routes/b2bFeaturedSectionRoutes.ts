@@ -6,9 +6,10 @@ import upload from "../middleware/uploads";
 
 const router = express.Router();
 
-const REQUIRED_WIDTH = 473;
-const REQUIRED_HEIGHT = 300;
-const MAX_FEATURED_ITEMS = 3;
+// Full-width homepage banner.
+const REQUIRED_WIDTH = 1920;
+const REQUIRED_HEIGHT = 500;
+const MAX_FEATURED_ITEMS = 1;
 
 const getUploadedPath = (file?: Express.Multer.File) =>
   file ? `/uploads/${file.filename}` : "";
@@ -139,8 +140,10 @@ router.get("/", async (_req: Request, res: Response) => {
 
 router.get("/active", async (_req: Request, res: Response) => {
   try {
+    // The B2B home page shows a single banner.
     const items = await B2BFeaturedSection.find({ isActive: true })
-      .sort({ sortOrder: 1, createdAt: 1 });
+      .sort({ sortOrder: 1, createdAt: 1 })
+      .limit(1);
 
     res.json(items);
   } catch (err: any) {
@@ -168,7 +171,7 @@ router.post("/", upload.single("image"), async (req: Request, res: Response) => 
     if (existingCount >= MAX_FEATURED_ITEMS) {
       await deleteStoredFile(getUploadedPath(file));
       return res.status(400).json({
-        message: `Only ${MAX_FEATURED_ITEMS} featured images are allowed. Delete one before uploading a new one.`,
+        message: `Only ${MAX_FEATURED_ITEMS} B2B banner is allowed. Delete the existing one before uploading a new one.`,
       });
     }
 

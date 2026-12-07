@@ -92,6 +92,24 @@ export interface IClinic extends Document {
   rejectionReason?: string;
   approvedAt?: Date;
 
+  // Profile edits made by the clinic itself are NOT applied directly: they
+  // are parked here until an admin approves them (see PUT /clinics/:id).
+  pendingUpdate?: {
+    data: Record<string, any>;
+    fields: string[];
+    requestedAt: Date;
+    status: "pending" | "rejected";
+    rejectionReason?: string;
+  } | null;
+  // Outcome of the most recent admin decision on a profile-change request.
+  updateReview?: {
+    status: "approved" | "rejected";
+    at: Date;
+    reason?: string;
+    fields: string[];
+    requestedAt?: Date;
+  } | null;
+
   // Set only when this clinic was created via a B2BUser's "Become a
   // Clinic" conversion. The B2BUser account stays fully usable until an
   // admin approves this clinic (see clinicRoutes.ts's /approve route,
@@ -244,6 +262,34 @@ const ClinicSchema = new Schema<IClinic>(
     },
     rejectionReason: { type: String, default: "" },
     approvedAt: { type: Date },
+
+    updateReview: {
+      type: new Schema(
+        {
+          status: { type: String, enum: ["approved", "rejected"] },
+          at: { type: Date, default: Date.now },
+          reason: { type: String, default: "" },
+          fields: { type: [String], default: [] },
+          requestedAt: { type: Date },
+        },
+        { _id: false }
+      ),
+      default: undefined,
+    },
+
+    pendingUpdate: {
+      type: new Schema(
+        {
+          data: { type: Schema.Types.Mixed, default: {} },
+          fields: { type: [String], default: [] },
+          requestedAt: { type: Date, default: Date.now },
+          status: { type: String, enum: ["pending", "rejected"], default: "pending" },
+          rejectionReason: { type: String, default: "" },
+        },
+        { _id: false, minimize: false }
+      ),
+      default: undefined,
+    },
 
     convertedFromB2BUserId: {
       type: Schema.Types.ObjectId,

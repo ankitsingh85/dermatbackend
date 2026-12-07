@@ -7,6 +7,7 @@ import path from "path";
 import http from "http";
 import { Server } from "socket.io";
 import Clinic from "./models/clinic";
+import { migrateAdminPermissions } from "./models/admin";
 import User from "./models/user";
 
 // Routes
@@ -22,6 +23,8 @@ import serviceRoutes from "./routes/serviceRoutes";
 import offer1Routes from "./routes/productOfferRoutes";
 import offer2Routes from "./routes/treatmentOfferRoutes";
 import offer3Routes from "./routes/clinicOfferRoutes";
+import b2bOfferRoutes from "./routes/b2bOfferRoutes";
+import b2bEnquiryRoutes from "./routes/b2bEnquiryRoutes";
 import doctorAdminRoutes from "./routes/admindoctorRoutes";
 import serviceCategoryRoutes from "./routes/serviceCategoryRoutes";
 import clinicServiceRoutes from "./routes/clinicServiceRoutes";
@@ -103,6 +106,8 @@ app.use("/api/services", serviceRoutes);
 app.use("/api/offer1", offer1Routes);
 app.use("/api/offer2", offer2Routes);
 app.use("/api/offer3", offer3Routes);
+app.use("/api/b2b-offers", b2bOfferRoutes);
+app.use("/api/b2b-enquiries", b2bEnquiryRoutes);
 app.use("/api/doctoradmin", doctorAdminRoutes);
 app.use("/api/service-categories", serviceCategoryRoutes);
 app.use("/api/clinic-services", clinicServiceRoutes);
@@ -165,6 +170,13 @@ mongoose
       }
     } catch (migrationErr) {
       console.error("⚠️ Clinic approvalStatus backfill failed:", migrationErr);
+    }
+
+    try {
+      const migrated = await migrateAdminPermissions();
+      if (migrated) console.log(`✅ Migrated module permissions for ${migrated} admin(s)`);
+    } catch (e) {
+      console.error("⚠️ Admin permission migration failed:", e);
     }
 
     // One-time repair: the old `email` unique index on User was NOT
