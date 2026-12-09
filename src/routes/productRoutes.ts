@@ -1,5 +1,6 @@
 import express, { Request, Response } from "express";
 import fs from "fs";
+import mongoose from "mongoose";
 import * as XLSX from "xlsx";
 import { parseCsvRows } from "../utils/bulkUploadCsv";
 import upload from "../middleware/uploads";
@@ -1076,99 +1077,107 @@ message:"Deleted"
    identity — and only once per product. */
 
 
+/* Which products has the logged-in user already reviewed? (so the order
+   pages can show "Reviewed" instead of the write-a-review button) */
+router.get("/reviews/mine/ids", userAuth, async (req: UserAuthRequest, res) => {
+  try {
+    const userId = req.user?.id;
+    if (!userId) return res.status(401).json({ message: "Please log in" });
+    const rows = await Product.find({ "reviews.userId": userId }).select("_id").lean();
+    res.json({ productIds: rows.map((r: any) => String(r._id)) });
+  } catch (err: any) {
+    res.status(500).json({ message: "Failed to load your reviews", error: err.message });
+  }
+});
+
+const removeUploaded = async (files?: Express.Multer.File[]) => {
+  await Promise.all(
+    (files || []).map((f) => fs.promises.unlink(f.path).catch(() => undefined))
+  );
+};
+
 router.post(
-"/:id/reviews",
+  "/:id/reviews",
+  userAuth,
+  upload.array("images", 5),
+  async (req: UserAuthRequest, res) => {
+    const files = ((req.files as Express.Multer.File[]) || []).filter((f) =>
+      String(f.mimetype || "").startsWith("image/")
+    );
+    const discardAll = () => removeUploaded((req.files as Express.Multer.File[]) || []);
+    try {
+      const userId = req.user?.id;
+      if (!userId) {
+        await discardAll();
+        return res.status(401).json({ message: "Please log in to write a review" });
+      }
 
-userAuth,
+      if (!mongoose.isValidObjectId(req.params.id)) {
+        await discardAll();
+        return res.status(400).json({ message: "Reviews can only be written for products" });
+      }
 
-async(req: UserAuthRequest, res) => {
+      const rating = Number(req.body.rating);
+      const comment = String(req.body.comment ?? "").trim();
+      if (!Number.isFinite(rating) || rating < 1 || rating > 5 || !comment) {
+        await discardAll();
+        return res.status(400).json({ message: "Rating (1-5) and comment are required" });
+      }
 
-try {
+      const product = await Product.findById(req.params.id);
+      if (!product) {
+        await discardAll();
+        return res.status(404).json({ message: "Not found" });
+      }
 
-const userId = req.user?.id;
-if (!userId) {
-  return res.status(401).json({ message: "Please log in to write a review" });
-}
+      const hasPurchased = await Order.exists({
+        userId,
+        paymentStatus: "success",
+        status: "Delivered",
+        "products.id": req.params.id,
+      });
+      if (!hasPurchased) {
+        await discardAll();
+        return res.status(403).json({
+          message:
+            "You can review a product once your order for it has been delivered.",
+        });
+      }
 
-const { rating, comment } = req.body;
-if (!rating || !comment) {
-  return res.status(400).json({ message: "Rating and comment are required" });
-}
+      if (product.reviews.some((review) => review.userId === userId)) {
+        await discardAll();
+        return res.status(409).json({ message: "You have already reviewed this product" });
+      }
 
-const product =
-await Product.findById(
-req.params.id
+      const user = await User.findById(userId).select("name");
+      if (!user) {
+        await discardAll();
+        return res.status(401).json({ message: "User not found" });
+      }
+
+      // Non-image uploads are dropped (and deleted from disk).
+      await removeUploaded(
+        ((req.files as Express.Multer.File[]) || []).filter((f) => !files.includes(f))
+      );
+
+      product.reviews.push({
+        rating,
+        comment,
+        user: user.name,
+        userId,
+        images: files.map((f) => `/uploads/${f.filename}`),
+      });
+
+      product.rating =
+        product.reviews.reduce((sum, r) => sum + r.rating, 0) / product.reviews.length;
+
+      await product.save();
+      res.json(product);
+    } catch (err: any) {
+      await discardAll();
+      res.status(500).json({ message: "Failed to submit review", error: err.message });
+    }
+  }
 );
-
-
-
-if(!product)
-
-return res
-.status(404)
-.json({
-message:"Not found"
-});
-
-const hasPurchased = await Order.exists({
-  userId,
-  paymentStatus: "success",
-  "products.id": req.params.id,
-});
-
-if (!hasPurchased) {
-  return res.status(403).json({
-    message: "You can only review a product you've purchased.",
-  });
-}
-
-const alreadyReviewed = product.reviews.some(
-  (review) => review.userId === userId
-);
-if (alreadyReviewed) {
-  return res.status(409).json({ message: "You have already reviewed this product" });
-}
-
-const user = await User.findById(userId).select("name");
-if (!user) {
-  return res.status(401).json({ message: "User not found" });
-}
-
-product.reviews.push({
-  rating,
-  comment,
-  user: user.name,
-  userId,
-});
-
-
-
-product.rating =
-
-product.reviews.reduce(
-(a,r)=>a+r.rating,
-0
-)
-
-/ product.reviews.length;
-
-
-
-
-await product.save();
-
-
-
-res.json(product);
-
-} catch (err: any) {
-  res.status(500).json({ message: "Failed to submit review", error: err.message });
-}
-
-}
-
-);
-
-
 
 export default router;

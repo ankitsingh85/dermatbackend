@@ -26,6 +26,9 @@ export interface IReview {
   // purchase and block a second review from the same buyer.
   userId?: string;
 
+  // Photos the buyer attached to their review (stored /uploads paths).
+  images?: string[];
+
   createdAt?: Date;
 
   updatedAt?: Date;
@@ -150,6 +153,11 @@ const ReviewSchema = new Schema<IReview>(
 
     userId: {
       type: String,
+    },
+
+    images: {
+      type: [String],
+      default: [],
     },
 
     createdAt: {
